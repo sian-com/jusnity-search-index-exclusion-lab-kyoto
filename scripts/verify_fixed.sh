@@ -230,15 +230,34 @@ expect_code "L4 owner /mypage" "$(get l4_6 /mypage -H "Cookie: ${M1}")" 302
 expect_code "L4 member03 unknown ref" "$(get l4_7 /favorites/AAAAAAAAAAAAAAAA -H "Cookie: ${M3}")" 404
 read_logs_after "$start_id" > "$TMP_DIR/new_logs.json"
 read_logs_after 0 > "$TMP_DIR/all_logs.json"
-docker compose logs --no-color app > "$TMP_DIR/app_stdout.log"
-for marker in "${FAV1#/favorites/}" "${FAV2#/favorites/}" yamada-taro sato-hanako demo-session "$EXPIRED"; do
-  if grep -qF -- "$marker" "$TMP_DIR/app_stdout.log"; then
-    echo "FAIL: app stdout access log contains '${marker}' (favorites refs / name slugs / session values must be masked)" >&2
+# 記録は追記専用（app の DB 接続からの UPDATE・DELETE はトリガーで拒否される）
+for stmt in "UPDATE member_page_access_log SET decision = 'allowed'" "DELETE FROM member_page_access_log"; do
+  if docker compose exec -T app python3 -c 'import os,sys,sqlite3; c=sqlite3.connect(os.environ["LAB_DB_PATH"]); c.execute(sys.argv[1]); c.commit()' "$stmt" > /dev/null 2>&1; then
+    echo "FAIL: access log must be append-only, but '${stmt}' succeeded" >&2
     exit 1
   fi
 done
-if ! grep -qF -- "/favorites/*" "$TMP_DIR/app_stdout.log"; then
-  echo "FAIL: app stdout access log should record member-page requests with the path masked as /favorites/*" >&2
+# 形の崩れた要求（要求行にパスを含む 400）でも、標準出力に参照値を出さない
+docker compose exec -T app python3 -c 'import socket,sys; s=socket.create_connection(("127.0.0.1",8000),3); s.sendall(("GET /favorites/"+sys.argv[1]+" extra HTTP/1.1\r\n\r\n").encode()); s.recv(4096); s.close()' "${FAV1#/favorites/}" > /dev/null
+sleep 1
+docker compose logs --no-color app > "$TMP_DIR/app_stdout.log"
+docker compose logs --no-color gateway > "$TMP_DIR/gateway_stdout.log"
+for marker in "${FAV1#/favorites/}" "${FAV2#/favorites/}" yamada-taro sato-hanako demo-session "$EXPIRED"; do
+  for svc in app gateway; do
+    if grep -qF -- "$marker" "$TMP_DIR/${svc}_stdout.log"; then
+      echo "FAIL: ${svc} stdout access log contains '${marker}' (favorites refs / name slugs / session values must be masked)" >&2
+      exit 1
+    fi
+  done
+done
+for svc in app gateway; do
+  if ! grep -qF -- "/favorites/*" "$TMP_DIR/${svc}_stdout.log"; then
+    echo "FAIL: ${svc} stdout access log should record member-page requests with the path masked as /favorites/*" >&2
+    exit 1
+  fi
+done
+if ! grep -qF -- "request error (code 400)" "$TMP_DIR/app_stdout.log"; then
+  echo "FAIL: a malformed request line should be logged as 'request error (code 400)' without the request line" >&2
   exit 1
 fi
 
@@ -266,7 +285,7 @@ for marker in ("山田", "佐藤", "鈴木", "高橋", "yamada", "sato-", "suzuk
                "@example.invalid", "090-0000-", "demo-session", "not-a-real-session", "expired-session", "LabRudeBot", "LabPoliteBot"):
     if marker in all_raw:
         sys.exit(f"FAIL: access log contains {marker!r}")
-print(f"PASS [4]: {len(actual)} requests recorded 1-to-1 (owner/other_member/member/anonymous/crawler, allowed/denied) with no personal data, slugs, session values or raw UA.")
+print(f"PASS [4]: {len(actual)} requests recorded 1-to-1 (owner/other_member/member/anonymous/crawler, allowed/denied) with no personal data, slugs, session values or raw UA; log is append-only; app/gateway stdout masked.")
 PY
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"

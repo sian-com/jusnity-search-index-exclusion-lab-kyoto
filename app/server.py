@@ -160,12 +160,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_request(self, code="-", size="-") -> None:
         # 標準出力のアクセスログにも URL の中身（参照値や旧 URL の氏名部分）を残さない
-        path = urlsplit(self.path).path
+        try:
+            path = urlsplit(getattr(self, "path", "") or "").path
+        except ValueError:
+            path = "?"
         if path.startswith("/favorites/"):
             path = "/favorites/*"
         elif path.startswith("/members/"):
             path = "/members/*"
-        self.log_message("%s %s -> %s", self.command, path[:80], code)
+        self.log_message("%s %s -> %s", getattr(self, "command", None) or "-", path[:80], code)
+
+    def log_error(self, format, *args) -> None:
+        # 標準ライブラリは形の崩れた要求を受けると、要求行（パスを含む）を引数にしてここを呼ぶ。
+        # 伏せ字化を通らないので、引数は出さずに状態コードだけを残す。
+        code = args[0] if args and isinstance(args[0], int) else "-"
+        self.log_message("request error (code %s)", code)
 
     # -- 送信の補助
     def send(self, status: int, body: str, content_type: str, headers: dict | None = None) -> None:
@@ -265,7 +274,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.logout()
             return self.not_found()
         except Exception as exc:  # 例外の中身は応答に出さない
-            self.log_error("handler error: %s", type(exc).__name__)
+            self.log_message("handler error: %s", type(exc).__name__)
             self.send(500, json.dumps({"detail": "internal_server_error"}), "application/json")
 
     # -- 公開ページ

@@ -45,6 +45,17 @@ CREATE TABLE member_page_access_log (
     http_status     INTEGER NOT NULL
 );
 
+-- 閲覧記録は追記専用にする（app からの書き換え・削除をトリガーで拒否する）。
+-- DB ファイルそのものに書ける者は消せるので、改ざんへの耐性が要るなら別の場所へ退避する（ラボでは扱わない）。
+CREATE TRIGGER member_page_access_log_no_update BEFORE UPDATE ON member_page_access_log
+BEGIN
+    SELECT RAISE(ABORT, 'member_page_access_log is append-only');
+END;
+CREATE TRIGGER member_page_access_log_no_delete BEFORE DELETE ON member_page_access_log
+BEGIN
+    SELECT RAISE(ABORT, 'member_page_access_log is append-only');
+END;
+
 INSERT INTO members (member_id, login_id, display_name, joined_on, email, phone, address) VALUES
     (1, 'member01', '山田 太郎', '2025-04-01', 'taro.yamada@example.invalid',     '090-0000-0011', '架空県サンプル市1-1'),
     (2, 'member02', '佐藤 花子', '2025-06-15', 'hanako.sato@example.invalid',     '090-0000-0012', '架空県サンプル市2-2'),
