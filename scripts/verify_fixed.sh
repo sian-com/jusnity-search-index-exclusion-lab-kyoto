@@ -64,6 +64,8 @@ expect_code "/sitemap.xml" "$(get sitemap /sitemap.xml)" 200
 expect_code "/robots.txt" "$(get robots /robots.txt)" 200
 expect_code "/videos/101" "$(get video101 /videos/101)" 200
 expect_code "/login" "$(get login /login)" 200
+expect_code "/sitemap.xml (spoofed Host)" "$(get sitemap_spoof /sitemap.xml -H 'Host: attacker.example')" 200
+expect_code "/robots.txt (spoofed Host)" "$(get robots_spoof /robots.txt -H 'Host: attacker.example')" 200
 python3 scripts/lab_crawler.py --base "$BASE_URL" --mode polite --out "$TMP_DIR/polite.json" > /dev/null
 
 python3 - "$TMP_DIR" <<'PY'
@@ -85,6 +87,9 @@ def header(hdr_text, name):
     return None
 
 paths = [urlsplit(x).path for x in re.findall(r"<loc>(.*?)</loc>", rd("sitemap.body"))]
+for name in ("sitemap_spoof", "robots_spoof"):
+    if "attacker.example" in rd(f"{name}.body"):
+        sys.exit(f"FAIL: {name}: base URL must come from configuration, not the Host header")
 if paths != ["/", "/videos/101", "/videos/102", "/videos/103"]:
     sys.exit(f"FAIL: sitemap must list exactly the public pages, got {paths}")
 
@@ -124,7 +129,7 @@ fav1, fav2 = sys.argv[2], sys.argv[3]
 rd = lambda n: (d / n).read_text(encoding="utf-8")
 pii = ["山田", "太郎", "佐藤", "花子", "鈴木", "一郎", "高橋", "美咲",
        "2025-04-01", "2025-06-15", "2025-09-30", "2026-01-20",
-       "@example.invalid", "090-0000-", "サンプル区",
+       "@example.invalid", "090-0000-", "サンプル市",
        "yamada", "taro", "sato", "hanako", "suzuki", "ichiro", "takahashi", "misaki"]
 
 for url in (fav1, fav2):
@@ -158,6 +163,19 @@ expect_code "anonymous /mypage" "$(get anon_mypage /mypage)" 302
 expect_code "other member favorites" "$(get m2_fav1 "$FAV1" -H "Cookie: ${M2}")" 404
 expect_code "owner unknown ref" "$(get m1_unknown /favorites/AAAAAAAAAAAAAAAA -H "Cookie: ${M1}")" 404
 expect_code "anonymous legacy URL" "$(get anon_legacy /members/yamada-taro/favorites -A "$BOT_UA")" 404
+EXPIRED="expired-session-for-verify"
+docker compose exec -T app python3 -c 'import os,sys,time,sqlite3; c=sqlite3.connect(os.environ["LAB_DB_PATH"]); c.execute("INSERT OR REPLACE INTO sessions (session_token, member_id, expires_at) VALUES (?, 1, ?)", (sys.argv[1], int(time.time()) - 1)); c.commit()' "$EXPIRED"
+expect_code "expired session favorites" "$(get expired_fav "$FAV1" -H "Cookie: lab_session=${EXPIRED}")" 302
+login_code="$(curl -sS -m 5 -o /dev/null -D "$TMP_DIR/login_m4.hdr" -w '%{http_code}' --data 'login_id=member04&password=lab-demo-pass' "${BASE_URL}/login")"
+expect_code "member04 login" "$login_code" 303
+M4_TOKEN="$(python3 -c 'import re,sys; m=re.search(r"(?im)^set-cookie:\s*lab_session=([A-Za-z0-9_-]+);[^\r\n]*max-age=([0-9]+)", open(sys.argv[1], encoding="utf-8").read()); print(m.group(1) if m and 0 < int(m.group(2)) <= 3600 else "")' "$TMP_DIR/login_m4.hdr")"
+if [[ -z "$M4_TOKEN" ]]; then
+  echo "FAIL: login must issue a lab_session cookie with a Max-Age of at most 1 hour" >&2
+  exit 1
+fi
+expect_code "member04 /mypage after login" "$(get m4_mypage /mypage -H "Cookie: lab_session=${M4_TOKEN}")" 302
+expect_code "member04 logout" "$(get m4_logout /logout -X POST -H "Cookie: lab_session=${M4_TOKEN}")" 303
+expect_code "member04 /mypage after logout" "$(get m4_after /mypage -H "Cookie: lab_session=${M4_TOKEN}")" 302
 python3 scripts/lab_crawler.py --base "$BASE_URL" --mode rude --seed "$FAV1" --seed "$FAV2" \
   --seed /members/yamada-taro/favorites --seed /members/sato-hanako/favorites --out "$TMP_DIR/rude.json" > /dev/null
 
@@ -174,9 +192,11 @@ def header(hdr_text, name):
             return v.strip()
     return None
 
-for name in ("anon_fav", "bot_fav", "bad_fav", "anon_mypage"):
+for name in ("anon_fav", "bot_fav", "bad_fav", "anon_mypage", "expired_fav", "m4_after"):
     if header(rd(f"{name}.hdr"), "location") != "/login":
         sys.exit(f"FAIL: {name} must redirect to /login")
+if not (header(rd("m4_mypage.hdr"), "location") or "").startswith("/favorites/"):
+    sys.exit("FAIL: a freshly logged-in member must reach their own favorites from /mypage")
 for name in ("anon_fav", "bot_fav", "bad_fav", "m2_fav1", "m1_unknown", "anon_legacy"):
     body = rd(f"{name}.body")
     for marker in ("山田 太郎", "オンライン会議の進め方", "表計算のはじめかた"):
@@ -192,7 +212,7 @@ bad = [x["path"] for x in crawl["index"] if x["path"].startswith(("/favorites", 
 dump = json.dumps(crawl["index"], ensure_ascii=False)
 if bad or any(n in dump for n in ("山田 太郎", "佐藤 花子", "鈴木 一郎", "高橋 美咲")):
     sys.exit(f"FAIL: rude crawler (ignores robots/noindex) indexed member pages: {bad}")
-print("PASS [3]: anonymous / crawler / invalid session -> 302 /login, other member & unknown ref -> 404, no-store, rude crawler indexed no member page.")
+print("PASS [3]: anonymous / crawler / invalid / expired / logged-out session -> 302 /login, other member & unknown ref -> 404, no-store, rude crawler indexed no member page.")
 PY
 
 echo "=== [4] Layer 4: every member-page request is recorded 1-to-1 without personal data ==="
@@ -210,6 +230,17 @@ expect_code "L4 owner /mypage" "$(get l4_6 /mypage -H "Cookie: ${M1}")" 302
 expect_code "L4 member03 unknown ref" "$(get l4_7 /favorites/AAAAAAAAAAAAAAAA -H "Cookie: ${M3}")" 404
 read_logs_after "$start_id" > "$TMP_DIR/new_logs.json"
 read_logs_after 0 > "$TMP_DIR/all_logs.json"
+docker compose logs --no-color app > "$TMP_DIR/app_stdout.log"
+for marker in "${FAV1#/favorites/}" "${FAV2#/favorites/}" yamada-taro sato-hanako demo-session "$EXPIRED"; do
+  if grep -qF -- "$marker" "$TMP_DIR/app_stdout.log"; then
+    echo "FAIL: app stdout access log contains '${marker}' (favorites refs / name slugs / session values must be masked)" >&2
+    exit 1
+  fi
+done
+if ! grep -qF -- "/favorites/*" "$TMP_DIR/app_stdout.log"; then
+  echo "FAIL: app stdout access log should record member-page requests with the path masked as /favorites/*" >&2
+  exit 1
+fi
 
 python3 - "$TMP_DIR/new_logs.json" "$TMP_DIR/all_logs.json" "${FAV1#/favorites/}" <<'PY'
 import json, pathlib, sys
@@ -232,7 +263,7 @@ if actual != expected:
 if any(not r.get("accessed_at") for r in rows):
     sys.exit("FAIL: accessed_at missing")
 for marker in ("山田", "佐藤", "鈴木", "高橋", "yamada", "sato-", "suzuki", "takahashi", "2025-04-01",
-               "@example.invalid", "090-0000-", "demo-session", "not-a-real-session", "LabRudeBot", "LabPoliteBot"):
+               "@example.invalid", "090-0000-", "demo-session", "not-a-real-session", "expired-session", "LabRudeBot", "LabPoliteBot"):
     if marker in all_raw:
         sys.exit(f"FAIL: access log contains {marker!r}")
 print(f"PASS [4]: {len(actual)} requests recorded 1-to-1 (owner/other_member/member/anonymous/crawler, allowed/denied) with no personal data, slugs, session values or raw UA.")

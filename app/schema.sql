@@ -27,10 +27,13 @@ CREATE TABLE favorites (
 
 CREATE TABLE sessions (
     session_token TEXT PRIMARY KEY,
-    member_id     INTEGER NOT NULL REFERENCES members(member_id)
+    member_id     INTEGER NOT NULL REFERENCES members(member_id),
+    expires_at    INTEGER NOT NULL          -- 有効期限（UNIX 時刻。過ぎたセッションは使えない）
 );
 
 -- 会員専用ページの閲覧記録（事後の調査に使う表）。氏名・URL の氏名部分・セッションの値は入れない。
+-- ラボでは app の起動のたびに DB を作り直し、ボリュームも使わないため、記録はコンテナの再起動・再作成で消える（揮発）。
+-- 保存期間・ローテーション・外部への退避は実装していない（実運用では保存期間を決めて別の場所へ残す）。
 CREATE TABLE member_page_access_log (
     log_id          INTEGER PRIMARY KEY AUTOINCREMENT,
     accessed_at     TEXT NOT NULL,
@@ -59,9 +62,9 @@ INSERT INTO favorites (member_id, video_id) VALUES
     (2, 102),
     (3, 101), (3, 102);
 
--- 演習スクリプト用の固定セッション（デモ用。本番で固定値を使わないこと）
-INSERT INTO sessions (session_token, member_id) VALUES
-    ('demo-session-member01', 1),
-    ('demo-session-member02', 2),
-    ('demo-session-member03', 3),
-    ('demo-session-member04', 4);
+-- 演習スクリプト用の固定セッション（デモ用。本番で固定値を使わないこと）。有効期限は起動（DB 作成）から8時間。
+INSERT INTO sessions (session_token, member_id, expires_at) VALUES
+    ('demo-session-member01', 1, CAST(strftime('%s', 'now') AS INTEGER) + 28800),
+    ('demo-session-member02', 2, CAST(strftime('%s', 'now') AS INTEGER) + 28800),
+    ('demo-session-member03', 3, CAST(strftime('%s', 'now') AS INTEGER) + 28800),
+    ('demo-session-member04', 4, CAST(strftime('%s', 'now') AS INTEGER) + 28800);

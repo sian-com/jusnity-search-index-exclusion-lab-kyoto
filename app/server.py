@@ -16,6 +16,7 @@ import os
 import re
 import secrets
 import sqlite3
+import time
 from datetime import datetime, timezone
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,7 +31,12 @@ DB_PATH = os.environ.get("LAB_DB_PATH", "/var/lib/lab/lab.db")
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DEMO_PASSWORD = "lab-demo-pass"  # 架空会員のデモ用パスワード（全員共通）
 SESSION_COOKIE = "lab_session"
-HOST_RE = re.compile(r"^[A-Za-z0-9.\-]{1,253}(:[0-9]{1,5})?$")
+# サイトマップ・robots.txt の基点 URL は Host ヘッダーではなく設定値から作る（Host の書き換えで別ホストの URL を載せさせない）
+PUBLIC_BASE_RE = re.compile(r"^https?://[A-Za-z0-9.\-]{1,253}(:[0-9]{1,5})?$")
+PUBLIC_BASE_URL = os.environ.get("LAB_PUBLIC_BASE_URL", "http://127.0.0.1:22360").rstrip("/")
+if not PUBLIC_BASE_RE.fullmatch(PUBLIC_BASE_URL):
+    raise SystemExit("LAB_PUBLIC_BASE_URL must look like http://127.0.0.1:22360")
+SESSION_TTL_SECONDS = 30 * 60  # ログインで発行したセッションの有効期限
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-]{8,128}$")
 REF_RE = re.compile(r"^[A-Za-z0-9_\-]{16}$")
 CRAWLER_UA_RE = re.compile(r"bot|crawl|spider|slurp", re.I)
@@ -188,12 +194,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_page(404, "error", f"ページが見つかりません｜{SITE_NAME}", "<h1>ページが見つかりません</h1>")
 
     def base_url(self) -> str:
-        host = self.headers.get("Host", "")
-        if not HOST_RE.fullmatch(host):
-            host = "localhost"
-        return f"http://{host}"
+        return PUBLIC_BASE_URL
 
-    def current_member(self):
+    def session_token(self):
         raw = self.headers.get("Cookie")
         if not raw:
             return None
@@ -204,10 +207,16 @@ class Handler(BaseHTTPRequestHandler):
         morsel = cookie.get(SESSION_COOKIE)
         if morsel is None or not TOKEN_RE.fullmatch(morsel.value):
             return None
+        return morsel.value
+
+    def current_member(self):
+        token = self.session_token()
+        if token is None:
+            return None
         rows = query(
             "SELECT m.member_id, m.login_id, m.favorites_ref FROM sessions s "
-            "JOIN members m ON m.member_id = s.member_id WHERE s.session_token = ?",
-            (morsel.value,),
+            "JOIN members m ON m.member_id = s.member_id WHERE s.session_token = ? AND s.expires_at > ?",
+            (token, int(time.time())),
         )
         return rows[0] if rows else None
 
@@ -252,6 +261,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.login_form()
             elif method == "POST" and path == "/login":
                 return self.login_submit()
+            elif method == "POST" and path == "/logout":
+                return self.logout()
             return self.not_found()
         except Exception as exc:  # 例外の中身は応答に出さない
             self.log_error("handler error: %s", type(exc).__name__)
@@ -348,13 +359,33 @@ class Handler(BaseHTTPRequestHandler):
         token = secrets.token_urlsafe(24)
         conn = connect()
         try:
-            conn.execute("INSERT INTO sessions (session_token, member_id) VALUES (?, ?)", (token, rows[0]["member_id"]))
+            now = int(time.time())
+            conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+            conn.execute(
+                "INSERT INTO sessions (session_token, member_id, expires_at) VALUES (?, ?, ?)",
+                (token, rows[0]["member_id"], now + SESSION_TTL_SECONDS),
+            )
             conn.commit()
         finally:
             conn.close()
         self.redirect(
             "/mypage", status=303, page_type="login",
-            headers={"Set-Cookie": f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax", **NO_STORE},
+            headers={"Set-Cookie": f"{SESSION_COOKIE}={token}; Path=/; Max-Age={SESSION_TTL_SECONDS}; HttpOnly; SameSite=Lax",
+                     **NO_STORE},
+        )
+
+    def logout(self) -> None:
+        token = self.session_token()
+        if token is not None:
+            conn = connect()
+            try:
+                conn.execute("DELETE FROM sessions WHERE session_token = ?", (token,))
+                conn.commit()
+            finally:
+                conn.close()
+        self.redirect(
+            "/login", status=303, page_type="login",
+            headers={"Set-Cookie": f"{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax", **NO_STORE},
         )
 
 
