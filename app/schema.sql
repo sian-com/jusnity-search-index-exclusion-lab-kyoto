@@ -5,7 +5,7 @@ CREATE TABLE members (
     login_id      TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL DEFAULT '',
     display_name  TEXT NOT NULL,
-    profile_slug  TEXT NOT NULL UNIQUE,   -- お気に入りページの URL に使う名前（氏名のローマ字）
+    favorites_ref TEXT UNIQUE,            -- お気に入りページの URL に使う参照値（起動時に乱数で発行。氏名から作らない）
     joined_on     TEXT NOT NULL,          -- 登録年月日
     email         TEXT NOT NULL,
     phone         TEXT NOT NULL,
@@ -30,7 +30,7 @@ CREATE TABLE sessions (
     member_id     INTEGER NOT NULL REFERENCES members(member_id)
 );
 
--- 会員専用ページの閲覧記録（事後の調査に使う表）
+-- 会員専用ページの閲覧記録（事後の調査に使う表）。氏名・URL の氏名部分・セッションの値は入れない。
 CREATE TABLE member_page_access_log (
     log_id          INTEGER PRIMARY KEY AUTOINCREMENT,
     accessed_at     TEXT NOT NULL,
@@ -42,11 +42,11 @@ CREATE TABLE member_page_access_log (
     http_status     INTEGER NOT NULL
 );
 
-INSERT INTO members (member_id, login_id, display_name, profile_slug, joined_on, email, phone, address) VALUES
-    (1, 'member01', '山田 太郎', 'yamada-taro',      '2025-04-01', 'taro.yamada@example.invalid',     '090-0000-0011', '架空県サンプル市1-1'),
-    (2, 'member02', '佐藤 花子', 'sato-hanako',      '2025-06-15', 'hanako.sato@example.invalid',     '090-0000-0012', '架空県サンプル市2-2'),
-    (3, 'member03', '鈴木 一郎', 'suzuki-ichiro',    '2025-09-30', 'ichiro.suzuki@example.invalid',   '090-0000-0013', '架空県サンプル市3-3'),
-    (4, 'member04', '高橋 美咲', 'takahashi-misaki', '2026-01-20', 'misaki.takahashi@example.invalid', '090-0000-0014', '架空県サンプル市4-4');
+INSERT INTO members (member_id, login_id, display_name, joined_on, email, phone, address) VALUES
+    (1, 'member01', '山田 太郎', '2025-04-01', 'taro.yamada@example.invalid',     '090-0000-0011', '架空県サンプル市1-1'),
+    (2, 'member02', '佐藤 花子', '2025-06-15', 'hanako.sato@example.invalid',     '090-0000-0012', '架空県サンプル市2-2'),
+    (3, 'member03', '鈴木 一郎', '2025-09-30', 'ichiro.suzuki@example.invalid',   '090-0000-0013', '架空県サンプル市3-3'),
+    (4, 'member04', '高橋 美咲', '2026-01-20', 'misaki.takahashi@example.invalid', '090-0000-0014', '架空県サンプル市4-4');
 
 INSERT INTO videos (video_id, title, summary) VALUES
     (101, '表計算のはじめかた', '表の作り方と簡単な集計を学ぶ入門動画です。'),

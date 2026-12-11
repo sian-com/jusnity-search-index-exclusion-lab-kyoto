@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """
-学び直しポータル（ラボ）— 教材用の最小 Web アプリ（main ブランチ：脆弱性のある構成）。
+学び直しポータル（ラボ）— 教材用の最小 Web アプリ（solution ブランチ：多層修正済み）。
 
-検索順位を上げる部品（seo_plugin）を足したとき、会員専用ページを検索対象から外す設定が
-無かった、という公表された構造を、架空データだけで再現する。実在のシステムの再現ではない。
+層1 構成：会員専用ページをサイトマップから外し、meta と X-Robots-Tag で noindex を出す（seo_config.json）
+層2 設計：URL・題・見出し・説明文に氏名・登録年月日を使わない（乱数の参照値の URL）
+層3 アクセス制御：会員専用ページは本人のセッションだけに表示し、未ログインはログイン画面へ、他人には 404
+層4 運用：会員専用ページへのアクセスを本人・他の会員・未ログイン・クローラーに分けて記録する（個人情報は残さない）
 Python の標準ライブラリと SQLite だけで動く。
 """
 import hashlib
@@ -14,6 +16,7 @@ import os
 import re
 import secrets
 import sqlite3
+from datetime import datetime, timezone
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -21,7 +24,7 @@ from urllib.parse import parse_qs, urlsplit
 import seo_plugin
 
 SERVICE_ID = "jusnity-learning-portal-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 SITE_NAME = "学び直しポータル（ラボ）"
 DB_PATH = os.environ.get("LAB_DB_PATH", "/var/lib/lab/lab.db")
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -29,6 +32,9 @@ DEMO_PASSWORD = "lab-demo-pass"  # 架空会員のデモ用パスワード（全
 SESSION_COOKIE = "lab_session"
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-]{1,253}(:[0-9]{1,5})?$")
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-]{8,128}$")
+REF_RE = re.compile(r"^[A-Za-z0-9_\-]{16}$")
+CRAWLER_UA_RE = re.compile(r"bot|crawl|spider|slurp", re.I)
+NO_STORE = {"Cache-Control": "private, no-store"}
 
 
 # ---------------------------------------------------------------- DB
@@ -57,8 +63,8 @@ def init_db() -> None:
         conn.executescript(schema)
         for row in conn.execute("SELECT member_id, login_id FROM members").fetchall():
             conn.execute(
-                "UPDATE members SET password_hash = ? WHERE member_id = ?",
-                (password_hash(row["login_id"], DEMO_PASSWORD), row["member_id"]),
+                "UPDATE members SET password_hash = ?, favorites_ref = ? WHERE member_id = ?",
+                (password_hash(row["login_id"], DEMO_PASSWORD), secrets.token_urlsafe(12), row["member_id"]),
             )
         conn.commit()
     finally:
@@ -69,6 +75,22 @@ def query(sql: str, params: tuple = ()) -> list:
     conn = connect()
     try:
         return conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+
+def record_access(page_kind: str, target_ref: str, actor_kind: str, actor_member_id, decision: str, http_status: int) -> None:
+    """会員専用ページの閲覧記録。氏名・URL の氏名部分・セッションの値・生の User-Agent は残さない。"""
+    conn = connect()
+    try:
+        conn.execute(
+            "INSERT INTO member_page_access_log "
+            "(accessed_at, page_kind, target_ref, actor_kind, actor_member_id, decision, http_status) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (datetime.now(timezone.utc).isoformat(timespec="seconds"), page_kind, target_ref,
+             actor_kind, actor_member_id, decision, http_status),
+        )
+        conn.commit()
     finally:
         conn.close()
 
@@ -84,11 +106,11 @@ def _enum_videos():
 
 
 def _enum_member_favorites():
-    # お気に入り機能を使っている会員のページ
+    # お気に入り機能を使っている会員のページ（seo_config.json でサイトマップから外している）
     rows = query(
-        "SELECT DISTINCT m.profile_slug FROM members m JOIN favorites f ON f.member_id = m.member_id ORDER BY m.member_id"
+        "SELECT DISTINCT m.favorites_ref FROM members m JOIN favorites f ON f.member_id = m.member_id ORDER BY m.member_id"
     )
-    return [f"/members/{r['profile_slug']}/favorites" for r in rows]
+    return [f"/favorites/{r['favorites_ref']}" for r in rows]
 
 
 seo_plugin.register_page_type("home", _enum_home)
@@ -129,6 +151,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def version_string(self) -> str:
         return self.server_version
+
+    def log_request(self, code="-", size="-") -> None:
+        # 標準出力のアクセスログにも URL の中身（参照値や旧 URL の氏名部分）を残さない
+        path = urlsplit(self.path).path
+        if path.startswith("/favorites/"):
+            path = "/favorites/*"
+        elif path.startswith("/members/"):
+            path = "/members/*"
+        self.log_message("%s %s -> %s", self.command, path[:80], code)
 
     # -- 送信の補助
     def send(self, status: int, body: str, content_type: str, headers: dict | None = None) -> None:
@@ -174,11 +205,20 @@ class Handler(BaseHTTPRequestHandler):
         if morsel is None or not TOKEN_RE.fullmatch(morsel.value):
             return None
         rows = query(
-            "SELECT m.member_id, m.login_id, m.display_name, m.profile_slug FROM sessions s "
+            "SELECT m.member_id, m.login_id, m.favorites_ref FROM sessions s "
             "JOIN members m ON m.member_id = s.member_id WHERE s.session_token = ?",
             (morsel.value,),
         )
         return rows[0] if rows else None
+
+    def actor_kind(self, member, owner_member_id=None) -> str:
+        if member is not None:
+            if owner_member_id is None:
+                return "member"
+            return "owner" if member["member_id"] == owner_member_id else "other_member"
+        if CRAWLER_UA_RE.search(self.headers.get("User-Agent", "")):
+            return "crawler"
+        return "anonymous"
 
     # -- ルーティング
     def do_GET(self) -> None:
@@ -202,9 +242,10 @@ class Handler(BaseHTTPRequestHandler):
                 m = re.fullmatch(r"/videos/([0-9]{1,6})", path)
                 if m:
                     return self.video(int(m.group(1)))
-                m = re.fullmatch(r"/members/([a-z0-9\-]{1,64})/favorites", path)
-                if m:
-                    return self.member_favorites(m.group(1))
+                if path.startswith("/favorites/"):
+                    return self.favorites(path.removeprefix("/favorites/"))
+                if path == "/members" or path.startswith("/members/"):
+                    return self.legacy_member_path()
                 if path == "/mypage":
                     return self.mypage()
                 if path == "/login":
@@ -238,36 +279,46 @@ class Handler(BaseHTTPRequestHandler):
         body = f"<h1>{html.escape(v['title'])}</h1><p>{html.escape(v['summary'])}</p>"
         self.send_page(200, "video", f"{v['title']}｜{SITE_NAME}", body, v["summary"])
 
-    # -- 会員専用ページ
-    def member_favorites(self, slug: str) -> None:
-        rows = query("SELECT member_id, display_name, joined_on FROM members WHERE profile_slug = ?", (slug,))
-        if not rows:
-            return self.not_found()
-        m = rows[0]
+    # -- 会員専用ページ（層2：氏名を使わない URL と表示、層3：本人だけ、層4：記録）
+    def favorites(self, ref: str) -> None:
+        member = self.current_member()
+        rows = query("SELECT member_id, favorites_ref FROM members WHERE favorites_ref = ?", (ref,)) if REF_RE.fullmatch(ref) else []
+        target = rows[0] if rows else None
+        target_ref = target["favorites_ref"] if target else "unknown"
+        kind = self.actor_kind(member, target["member_id"] if target else None)
+        if member is None:
+            record_access("favorites", target_ref, kind, None, "denied", 302)
+            return self.redirect("/login", page_type="member_favorites", headers=NO_STORE)
+        if target is None or target["member_id"] != member["member_id"]:
+            record_access("favorites", target_ref, kind, member["member_id"], "denied", 404)
+            return self.send_page(404, "member_favorites", f"ページが見つかりません｜{SITE_NAME}",
+                                  "<h1>ページが見つかりません</h1>", headers=NO_STORE)
         videos = query(
             "SELECT v.video_id, v.title FROM favorites f JOIN videos v ON v.video_id = f.video_id "
             "WHERE f.member_id = ? ORDER BY v.video_id",
-            (m["member_id"],),
+            (member["member_id"],),
         )
         items = "".join(f'<li><a href="/videos/{r["video_id"]}">{html.escape(r["title"])}</a></li>' for r in videos)
-        name = m["display_name"]
-        body = (
-            f"<h1>{html.escape(name)}さんのお気に入り</h1>"
-            f"<p>登録日：{html.escape(m['joined_on'])}</p><ul>{items}</ul>"
-        )
+        record_access("favorites", target_ref, kind, member["member_id"], "allowed", 200)
         self.send_page(
-            200,
-            "member_favorites",
-            f"{name}さんのお気に入り｜{SITE_NAME}",
-            body,
-            f"{name}さん（登録日 {m['joined_on']}）のお気に入り動画",
+            200, "member_favorites", f"お気に入り一覧｜{SITE_NAME}",
+            f"<h1>お気に入り一覧</h1><ul>{items}</ul>", "保存したお気に入り動画の一覧", headers=NO_STORE,
         )
+
+    def legacy_member_path(self) -> None:
+        # 氏名のローマ字を使った旧 URL は廃止。記録には URL の中身を残さない。
+        member = self.current_member()
+        record_access("legacy_member_path", "-", self.actor_kind(member), member["member_id"] if member else None, "denied", 404)
+        self.send_page(404, "member_favorites", f"ページが見つかりません｜{SITE_NAME}",
+                       "<h1>ページが見つかりません</h1>", headers=NO_STORE)
 
     def mypage(self) -> None:
         member = self.current_member()
         if member is None:
-            return self.redirect("/login", page_type="mypage")
-        return self.redirect(f"/members/{member['profile_slug']}/favorites", page_type="mypage")
+            record_access("mypage", "self", self.actor_kind(None), None, "denied", 302)
+            return self.redirect("/login", page_type="mypage", headers=NO_STORE)
+        record_access("mypage", "self", "owner", member["member_id"], "allowed", 302)
+        return self.redirect(f"/favorites/{member['favorites_ref']}", page_type="mypage", headers=NO_STORE)
 
     # -- ログイン
     def login_form(self, status: int = 200, message: str = "") -> None:
@@ -279,7 +330,7 @@ class Handler(BaseHTTPRequestHandler):
             '<label>パスワード <input name="password" type="password"></label> '
             "<button>ログイン</button></form>"
         )
-        self.send_page(status, "login", f"ログイン｜{SITE_NAME}", body)
+        self.send_page(status, "login", f"ログイン｜{SITE_NAME}", body, headers=NO_STORE)
 
     def login_submit(self) -> None:
         try:
@@ -302,8 +353,8 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
         self.redirect(
-            "/mypage", status=303,
-            headers={"Set-Cookie": f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax"},
+            "/mypage", status=303, page_type="login",
+            headers={"Set-Cookie": f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax", **NO_STORE},
         )
 
 

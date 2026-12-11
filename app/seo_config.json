@@ -1,8 +1,10 @@
 {
   "_note": "検索順位を上げるために足した SEO 部品の設定。ページの型ごとに、サイトマップへ載せるか・索引させないかを決める。",
+  "_note_member_pages": "会員専用ページ（お気に入り・マイページ・ログイン）はサイトマップから外し、meta と X-Robots-Tag の両方で noindex を出す。部品を足したり設定を変えたりしたら scripts/verify_fixed.sh で点検する。",
+  "_note_robots_txt": "robots.txt で Disallow すると検索エンジンが noindex を読めなくなるため、会員ページは Disallow しない。robots の指示は守らないクローラーには効かないので、アクセス制御（server.py）が本当の防御になる。",
   "default_robots": "index,follow",
-  "sitemap_exclude_page_types": [],
-  "noindex_page_types": [],
-  "x_robots_tag_noindex_page_types": [],
+  "sitemap_exclude_page_types": ["member_favorites", "mypage", "login"],
+  "noindex_page_types": ["member_favorites", "mypage", "login"],
+  "x_robots_tag_noindex_page_types": ["member_favorites", "mypage", "login"],
   "robots_txt_disallow": []
 }
