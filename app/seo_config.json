@@ -1,0 +1,8 @@
+{
+  "_note": "検索順位を上げるために足した SEO 部品の設定。ページの型ごとに、サイトマップへ載せるか・索引させないかを決める。",
+  "default_robots": "index,follow",
+  "sitemap_exclude_page_types": [],
+  "noindex_page_types": [],
+  "x_robots_tag_noindex_page_types": [],
+  "robots_txt_disallow": []
+}
