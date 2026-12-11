@@ -30,7 +30,9 @@ CREATE TABLE sessions (
     member_id     INTEGER NOT NULL REFERENCES members(member_id)
 );
 
--- 会員専用ページの閲覧記録（事後の調査に使う表）
+-- 会員専用ページの閲覧記録（事後の調査に使う表）。
+-- ラボでは app の起動のたびに DB を作り直し、ボリュームも使わないため、記録はコンテナの再起動・再作成で消える（揮発）。
+-- 保存期間・ローテーション・外部への退避は実装していない。
 CREATE TABLE member_page_access_log (
     log_id          INTEGER PRIMARY KEY AUTOINCREMENT,
     accessed_at     TEXT NOT NULL,
